@@ -1,0 +1,241 @@
+# Variables
+$VAULT_LDAP_LOGIN_ADDRESS = "VAULTURL"
+$VAULT_LDAP_LOGIN_API_VERSION = "v1"
+$VAULT_LDAP_LOGIN_NAMESPACE = "admin"
+$VAULT_LDAP_LOGIN_AUTH_PATH = "/auth/ldap"
+$VAULT_LDAP_LOGIN_USERNAME = Read-Host -Prompt "Enter LDAP Username"
+$VAULT_LDAP_LOGIN_PASSWORD = Read-Host -Prompt "Enter LDAP Password" -AsSecureString
+$commonName = Read-Host -Prompt "Enter CN"
+$pkiPath = "/example-pki/issue"  
+$roleName = "my-first-vault-cert"
+
+# Validation
+if ([string]::IsNullOrWhiteSpace($VAULT_LDAP_LOGIN_ADDRESS)) {
+    throw "Required parameter VAULT_LDAP_LOGIN_ADDRESS not specified"
+}
+if ([string]::IsNullOrWhiteSpace($VAULT_LDAP_LOGIN_API_VERSION)) {
+    throw "Required parameter VAULT_LDAP_LOGIN_API_VERSION not specified"
+}
+if ([string]::IsNullOrWhiteSpace($VAULT_LDAP_LOGIN_AUTH_PATH)) {
+    throw "Required parameter VAULT_LDAP_LOGIN_AUTH_PATH not specified"
+}
+if ([string]::IsNullOrWhiteSpace($VAULT_LDAP_LOGIN_USERNAME)) {
+    throw "Required parameter VAULT_LDAP_LOGIN_USERNAME not specified"
+}
+if ([string]::IsNullOrWhiteSpace($VAULT_LDAP_LOGIN_PASSWORD)) {
+    throw "Required parameter VAULT_LDAP_LOGIN_PASSWORD not specified"
+}
+
+# Helper functions
+###############################################################################
+function Get-WebRequestErrorBody {
+    param (
+        $RequestError
+    )
+
+    # Powershell < 6 you can read the Exception
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        if ($RequestError.Exception.Response) {
+            $reader = New-Object System.IO.StreamReader($RequestError.Exception.Response.GetResponseStream())
+            $reader.BaseStream.Position = 0
+            $reader.DiscardBufferedData()
+            $rawResponse = $reader.ReadToEnd()
+            $response = ""
+            try { $response = $rawResponse | ConvertFrom-Json } catch { $response = $rawResponse }
+            return $response
+        }
+    }
+    else {
+        return $RequestError.ErrorDetails.Message
+    }
+}
+###############################################################################
+
+$VAULT_LDAP_LOGIN_ADDRESS = $VAULT_LDAP_LOGIN_ADDRESS.TrimEnd('/')
+$VAULT_LDAP_LOGIN_AUTH_PATH = $VAULT_LDAP_LOGIN_AUTH_PATH.TrimStart('/').TrimEnd('/')
+$pkiPath = $pkiPath.TrimStart('/').TrimEnd('/')
+
+# Local variables
+
+$plainPassword = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
+    [Runtime.InteropServices.Marshal]::SecureStringToBSTR($VAULT_LDAP_LOGIN_PASSWORD)
+)
+
+try {
+    $payload = @{
+        password = $plainPassword
+    }
+    
+    $Headers = @{}
+    if (-not [string]::IsNullOrWhiteSpace($VAULT_LDAP_LOGIN_NAMESPACE)) {
+        Write-Verbose "Setting 'X-Vault-Namespace' header to: $VAULT_LDAP_LOGIN_NAMESPACE"
+        $Headers.Add("X-Vault-Namespace", $VAULT_LDAP_LOGIN_NAMESPACE)
+    }
+    
+    $uri = "$VAULT_LDAP_LOGIN_ADDRESS/$VAULT_LDAP_LOGIN_API_VERSION/$VAULT_LDAP_LOGIN_AUTH_PATH/login/$([uri]::EscapeDataString($VAULT_LDAP_LOGIN_USERNAME))"
+    Write-Verbose "Making request to $uri"
+    $response = Invoke-RestMethod -Method Post -Uri $uri -Body ($payload | ConvertTo-Json -Depth 10) -Headers $Headers
+     if ($Response.auth.client_token) {
+        $Token = $Response.auth.client_token
+        Write-Host "Successfully authenticated to Vault via LDAP."
+        Write-Host "Vault Token: $Token"
+
+        # Set the Vault token and address as environment variables
+        $env:VAULT_TOKEN = $Token
+        $env:VAULT_ADDR = $VaultAddress
+
+        Write-Host "VAULT_TOKEN and VAULT_ADDR environment variables set."}
+     }
+     
+catch {
+    $ExceptionMessage = $_.Exception.Message
+    $ErrorBody = Get-WebRequestErrorBody -RequestError $_
+    $Message = "An error occurred logging in with LDAP: $ExceptionMessage"
+    $AdditionalDetail = ""
+    if (![string]::IsNullOrWhiteSpace($ErrorBody)) {
+        if ($null -ne $ErrorBody.errors) {
+            $AdditionalDetail = $ErrorBody.errors -Join ","   
+        }
+        else {
+            $errorDetails = $null
+            try { $errorDetails = ConvertFrom-Json $ErrorBody } catch {}
+            $AdditionalDetail += if ($null -ne $errorDetails) { $errorDetails.errors -Join "," } else { $ErrorBody } 
+        }
+    }
+    
+    if (![string]::IsNullOrWhiteSpace($AdditionalDetail)) {
+        $Message += "`n`tDetail: $AdditionalDetail"
+    }
+
+    Write-Error $Message -Category ConnectionError
+}
+
+# Request a certificate and key from the PKI secrets engine
+$Headers2 = @{}
+if (-not [string]::IsNullOrWhiteSpace($VAULT_LDAP_LOGIN_NAMESPACE)) {
+    Write-Verbose "Setting 'X-Vault-Namespace' header to: $VAULT_LDAP_LOGIN_NAMESPACE"
+    Write-Verbose "Setting 'X-Vault-Token' header to: $Token"
+    $Headers2["X-Vault-Namespace"] = $VAULT_LDAP_LOGIN_NAMESPACE
+    $Headers2["X-Vault-Token"] = $Token
+}
+
+Write-Host "Requesting a certificate and key..."
+$pkiRequestBody = @{
+    common_name = $commonName
+} | ConvertTo-Json -Depth 10
+
+try {
+    $pkiResponse = Invoke-RestMethod -Method POST -Uri "$VAULT_LDAP_LOGIN_ADDRESS/v1/$pkiPath/$roleName" -Body $pkiRequestBody -ContentType "application/json" -Headers $Headers2
+
+    if (-not $pkiResponse.data.certificate -or -not $pkiResponse.data.private_key) {
+        Write-Host "Failed to retrieve certificate and key. Please check the role and PKI configuration." -ForegroundColor Red
+        exit 1
+    }
+
+    $certificate = $pkiResponse.data.certificate
+    $privateKey = $pkiResponse.data.private_key
+
+    Write-Host "Certificate and key successfully retrieved." -ForegroundColor Green
+} catch {
+    Write-Host "An error occurred while requesting the certificate and key: $_" -ForegroundColor Red
+    exit 1
+}
+
+# Define the file paths for the certificate and private key
+$certificateFilePath = "C:\Users\Administrator\Desktop\VaultStuff\certificate.pem"
+$privateKeyFilePath = "C:\Users\Administrator\Desktop\VaultStuff\privatekey.pem"
+
+# Write the certificate to the .pem file
+#Set-Content -Path $certificateFilePath -Value $certificate -Encoding Ascii -Force
+[System.GC]::Collect()
+[System.GC]::WaitForPendingFinalizers()
+Start-Sleep -Seconds 1
+
+# Write the private key to the .pem file
+#Set-Content -Path $privateKeyFilePath -Value $privateKey -Encoding Ascii -Force
+
+[System.IO.File]::WriteAllText($certificateFilePath, $certificate, [System.Text.Encoding]::ASCII)
+[System.IO.File]::WriteAllText($privateKeyFilePath, $privateKey, [System.Text.Encoding]::ASCII)
+
+
+# Optional: Output messages indicating success
+Write-Host "Certificate has been written to $certificateFilePath"
+Write-Host "Private key has been written to $privateKeyFilePath"
+
+Write-Host "LDAP Authentication and Certificate Request Successful." -ForegroundColor Green
+
+# Requires BouncyCastle.Crypto.dll
+# Download from: https://www.bouncycastle.org/csharp/
+
+
+Start-Sleep -Seconds 2
+
+# Path to BouncyCastle DLL (adjust if necessary)
+$BouncyCastlePath = "$env:ProgramFiles\PackageManagement\NuGet\Packages\BouncyCastle.1.8.9\lib\BouncyCastle.Crypto.dll" # Replace with the actual path
+if (!(Test-Path $BouncyCastlePath)) {
+    Write-Error "BouncyCastle DLL not found at '$BouncyCastlePath'. Please download and specify the correct path."
+    return
+}
+
+Add-Type -Path $BouncyCastlePath
+
+# Input PEM files
+$CertPemPath = "C:\Users\Administrator\Desktop\VaultStuff\certificate.pem" # Replace with your certificate PEM file path
+$KeyPemPath = "C:\Users\Administrator\Desktop\VaultStuff\privatekey.pem" # Replace with your private key PEM file path
+$PfxPath = "C:\Users\Administrator\Desktop\VaultStuff\output.pfx" # Replace with desired output PFX file path
+$PfxPassword = "test"
+
+# Check if input files exist
+if (!(Test-Path $CertPemPath)) {
+    Write-Error "Certificate PEM file not found at '$CertPemPath'."
+    return
+}
+if (!(Test-Path $KeyPemPath)) {
+    Write-Error "Private key PEM file not found at '$KeyPemPath'."
+    return
+}
+
+try {
+    # Load certificate
+    $certParser = [Org.BouncyCastle.X509.X509CertificateParser]::new()
+    $certificateBytes = Get-Content -Path $CertPemPath -Encoding Byte
+    $certificate = $certParser.ReadCertificate($certificateBytes)
+
+    # Load private key
+    $pemReader = [Org.BouncyCastle.OpenSsl.PemReader]::new([System.IO.StreamReader]::new($KeyPemPath))
+    $keyPair = $pemReader.ReadObject()
+
+    # Ensure $keyPair is an AsymmetricCipherKeyPair
+    if ($keyPair -isnot [Org.BouncyCastle.Crypto.AsymmetricCipherKeyPair]) {
+        throw "Invalid private key format. Expected AsymmetricCipherKeyPair."
+    }
+
+# Create PFX store
+$pfxStore = [Org.BouncyCastle.Pkcs.Pkcs12Store]::new()
+
+# Add certificate and private key to the PFX store (using SetKeyEntry and SetCertificateEntry on the store itself)
+$certEntry = [Org.BouncyCastle.Pkcs.X509CertificateEntry]::new($certificate)
+$keyEntry = [Org.BouncyCastle.Pkcs.AsymmetricKeyEntry]::new($keyPair.Private)
+$pfxStore.SetKeyEntry("key", $keyEntry, @([Org.BouncyCastle.X509.X509Certificate[]]@($certificate)))
+
+    # Convert SecureString to char array (correctly)
+    #$password = [System.Runtime.InteropServices.Marshal]::PtrToStringUni([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($PfxPassword))
+
+    # Write PFX to file
+    $stream = [System.IO.FileStream]::new($PfxPath, [System.IO.FileMode]::Create)
+    $pfxStore.Save($stream, $PfxPassword.ToCharArray(), [Org.BouncyCastle.Security.SecureRandom]::new())
+    $stream.Close()
+
+    Write-Host "PFX file created successfully at '$PfxPath'."
+}
+catch {
+    Write-Error "An error occurred: $_"
+}
+finally {
+    if ($password) {
+        # Securely clear the password from memory
+        $password = $null
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+    }
+} 
